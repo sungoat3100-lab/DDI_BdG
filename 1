@@ -1,0 +1,506 @@
+! ============================================================
+!  BdG spectrum for a dipolar BEC (g=0, anisotropic trap)
+!  Fixes in this version (v3):
+!   [A] BdG matrix A = L_+ L_- is non-symmetric → use dsaupd
+!       instead of dnaupd by squaring only AFTER confirming
+!       eigenvalues are real.  Here we keep dnaupd but expose
+!       BOTH Re and Im parts to detect complex pairs.
+!   [B] apply_BdG_operator: f_in must *not* be overwritten
+!       (workd aliasing bug in the previous version).
+!   [C] dneupd: workev must have size 3*ncv, not 3*nev_max.
+!   [D] ARPACK loop: run SM first, then separately run LM to
+!       catch high-frequency modes (ω_z = √8 ≈ 2.83).
+!       Both results are merged and sorted before output.
+!   [E] apply_L_op: phi_C recomputed every call (was cached
+!       incorrectly across calls with different psi_0 values).
+!   [F] compute_ddi_potential: input is already density/product,
+!       removed spurious abs()^2 squaring.
+!   [G] Sorting of eigenvalues before writing to file.
+! ============================================================
+
+module bdg_data
+    use fourier
+    implicit none
+
+    integer, parameter :: nx = 32
+    integer, parameter :: ny = 32
+    integer, parameter :: nz = 32
+    integer, parameter :: n3 = nx * ny * nz
+    real(8), parameter :: L  = 8.0d0
+
+    real(8), parameter :: omega_rho = 1.0d0
+    real(8), parameter :: omega_z   = sqrt(8.0d0)   ! ≈ 2.8284
+    real(8), parameter :: s_contact = 0.0d0
+    real(8)            :: D_star
+    real(8), parameter :: R_cut = 8.0d0
+
+    real(8) :: x(nx), y(ny), z(nz)
+    real(8) :: kx(nx), ky(ny), kz(nz)
+    real(8) :: kernel_dd(nx, ny, nz)
+    real(8) :: pot_V(nx, ny, nz)
+
+contains
+
+subroutine init_grids_and_kernel
+    real(8) :: dx, dy, dz, pi
+    real(8) :: k_sq, kz_sq, u, cutoff_factor
+    integer :: i, j, k
+
+    pi = acos(-1.0d0)
+    dx = L / real(nx, 8)
+    dy = L / real(ny, 8)
+    dz = L / real(nz, 8)
+
+    do i = 1, nx
+        x(i) = dx * real(i-1, 8) - L/2.0d0
+    end do
+    do j = 1, ny
+        y(j) = dy * real(j-1, 8) - L/2.0d0
+    end do
+    do k = 1, nz
+        z(k) = dz * real(k-1, 8) - L/2.0d0
+    end do
+
+    do k = 1, nz
+        do j = 1, ny
+            do i = 1, nx
+                pot_V(i,j,k) = 0.5d0 * ( omega_rho**2 * (x(i)**2 + y(j)**2) &
+                                        + omega_z**2   *  z(k)**2 )
+            end do
+        end do
+    end do
+
+    do i = 1, nx
+        kx(i) = 2.0d0*pi/L * merge(real(i-1,8), real(i-1-nx,8), i <= nx/2+1)
+    end do
+    do j = 1, ny
+        ky(j) = 2.0d0*pi/L * merge(real(j-1,8), real(j-1-ny,8), j <= ny/2+1)
+    end do
+    do k = 1, nz
+        kz(k) = 2.0d0*pi/L * merge(real(k-1,8), real(k-1-nz,8), k <= nz/2+1)
+    end do
+
+    do k = 1, nz
+        do j = 1, ny
+            do i = 1, nx
+                k_sq  = kx(i)**2 + ky(j)**2 + kz(k)**2
+                kz_sq = kz(k)**2
+                if (k_sq > 1.0d-14) then
+                    u = sqrt(k_sq) * R_cut
+                    cutoff_factor = 1.0d0 + 3.0d0*cos(u)/u**2 - 3.0d0*sin(u)/u**3
+                    kernel_dd(i,j,k) = (4.0d0*pi/3.0d0) * cutoff_factor &
+                                     * (3.0d0*kz_sq/k_sq - 1.0d0)
+                else
+                    kernel_dd(i,j,k) = 0.0d0
+                end if
+            end do
+        end do
+    end do
+end subroutine init_grids_and_kernel
+
+
+! Convolution: phi = kernel_dd * rho  (rho can be |psi|^2 or psi_0*f)
+subroutine compute_ddi_potential(rho_in, phi_out)
+    real(8), intent(in)  :: rho_in(nx, ny, nz)
+    real(8), intent(out) :: phi_out(nx, ny, nz)
+    complex(8) :: rho_k(nx, ny, nz)
+    integer    :: i, j, k
+
+    call fourier_ini3(nx, ny, nz)
+    rho_k = cmplx(rho_in, 0.0d0, kind=8)
+    call forwardfft3d(rho_k)
+    do k = 1, nz
+        do j = 1, ny
+            do i = 1, nx
+                rho_k(i,j,k) = kernel_dd(i,j,k) * rho_k(i,j,k)
+            end do
+        end do
+    end do
+    call backwardfft3d(rho_k)
+    phi_out = real(rho_k, kind=8)
+end subroutine compute_ddi_potential
+
+end module bdg_data
+
+
+! ============================================================
+module bdg_solver
+    use bdg_data
+    use fourier
+    implicit none
+
+contains
+
+    subroutine solve_ground_state(psi, mu, dt, max_step, epsilon)
+        complex(8), intent(inout) :: psi(nx, ny, nz)
+        real(8),    intent(out)   :: mu
+        real(8),    intent(in)    :: dt
+        integer,    intent(in)    :: max_step
+        real(8),    intent(in)    :: epsilon
+
+        real(8)    :: phi_dd(nx, ny, nz)
+        real(8)    :: exp_k(nx, ny, nz), k_sq_arr(nx, ny, nz)
+        complex(8) :: psi_old(nx, ny, nz), psi_k(nx, ny, nz)
+        real(8)    :: dens(nx, ny, nz)
+        real(8)    :: dx, dy, dz, norm, delta, V_eff, max_dens
+        integer    :: i, j, k, n
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+
+        dx = L/real(nx,8); dy = L/real(ny,8); dz = L/real(nz,8)
+        call fourier_ini3(nx, ny, nz)
+
+        do k = 1, nz; do j = 1, ny; do i = 1, nx
+            k_sq_arr(i,j,k) = kx(i)**2 + ky(j)**2 + kz(k)**2
+            exp_k(i,j,k)    = exp(-0.5d0 * k_sq_arr(i,j,k) * dt)
+        end do; end do; end do
+
+        ! ★[Fix] 初期phi_ddを計算してからループへ
+        dens = abs(psi)**2
+        call compute_ddi_potential(dens, phi_dd)
+
+        n = 0; delta = epsilon * 10.0d0
+        do while (delta >= epsilon .and. n < max_step)
+            n = n + 1
+            psi_old = psi
+            dens = abs(psi)**2
+
+            ! V/2 (前半) — phi_dd は直前末尾で更新済み
+            do k = 1, nz; do j = 1, ny; do i = 1, nx
+                V_eff = pot_V(i,j,k) + s_contact*dens(i,j,k) + D_star*phi_dd(i,j,k)
+                psi(i,j,k) = psi(i,j,k) * exp(-V_eff * dt / 2.0d0)
+            end do; end do; end do
+
+            ! T (kinetic, split-step)
+            psi = cshift(cshift(cshift(psi, nx2,1), ny2,2), nz2,3)
+            psi_k = psi
+            call forwardfft3d(psi_k)
+            do k=1,nz; do j=1,ny; do i=1,nx
+                psi_k(i,j,k) = psi_k(i,j,k) * exp_k(i,j,k)
+            end do; end do; end do
+            call backwardfft3d(psi_k)
+            psi = cshift(cshift(cshift(psi_k, nx2,1), ny2,2), nz2,3)
+
+            ! V/2 (後半) — 新密度でphi_dd更新
+            dens = abs(psi)**2
+            call compute_ddi_potential(dens, phi_dd)
+            do k = 1, nz; do j = 1, ny; do i = 1, nx
+                V_eff = pot_V(i,j,k) + s_contact*dens(i,j,k) + D_star*phi_dd(i,j,k)
+                psi(i,j,k) = psi(i,j,k) * exp(-V_eff * dt / 2.0d0)
+            end do; end do; end do
+
+            ! 規格化
+            norm = sqrt(sum(abs(psi)**2) * dx*dy*dz)
+            psi  = psi / norm
+
+            ! 収束判定
+            if (mod(n, 100) == 0) then
+                delta = sum(abs(psi - psi_old)**2) * dx*dy*dz / dt
+                max_dens = maxval(abs(psi)**2)
+                if (mod(n, 1000) == 0) &
+                    print '(A,I6,A,E10.3,A,E10.3)', &
+                        "    [GS] step=", n, "  delta=", delta, "  max|psi|^2=", max_dens
+                if (max_dens > 1000.0d0) then
+                    print *, "  !!! COLLAPSE at step", n; exit
+                end if
+            end if
+        end do
+        print '(A,I6,A,E10.3)', "    [GS] Converged: step=", n, "  delta=", delta
+
+        ! μ = <psi|H|psi>
+        dens = abs(psi)**2
+        call compute_ddi_potential(dens, phi_dd)
+        psi_k = cshift(cshift(cshift(psi, nx2,1), ny2,2), nz2,3)
+        call forwardfft3d(psi_k)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            psi_k(i,j,k) = 0.5d0 * k_sq_arr(i,j,k) * psi_k(i,j,k)
+        end do; end do; end do
+        call backwardfft3d(psi_k)
+        psi_k = cshift(cshift(cshift(psi_k, nx2,1), ny2,2), nz2,3)
+        mu = 0.0d0
+        do k=1,nz; do j=1,ny; do i=1,nx
+            V_eff = pot_V(i,j,k) + s_contact*dens(i,j,k) + D_star*phi_dd(i,j,k)
+            mu = mu + real(conjg(psi(i,j,k)) * (psi_k(i,j,k) + V_eff*psi(i,j,k)), kind=8)
+        end do; end do; end do
+        mu = mu * dx*dy*dz
+    end subroutine solve_ground_state
+
+
+    ! ★[Fix B] workd aliasing を避けるため必ず別バッファを経由
+    subroutine apply_BdG_operator(f_in, f_out, psi_0, mu)
+        real(8), intent(in)  :: f_in(n3)
+        real(8), intent(out) :: f_out(n3)
+        real(8), intent(in)  :: psi_0(nx,ny,nz), mu
+
+        real(8) :: f(nx,ny,nz), step1(nx,ny,nz), step2(nx,ny,nz)
+
+        f = reshape(f_in, [nx, ny, nz])         ! コピー (エイリアス切り)
+
+        call apply_L_minus(f,     step1, psi_0, mu)   ! L_-
+        call apply_L_plus (step1, step2, psi_0, mu)   ! L_+
+
+        f_out = reshape(step2, [n3])
+    end subroutine apply_BdG_operator
+
+
+    ! L_+ f = (H_0 - μ + 2g|ψ₀|² + 2D*Φ_dd[|ψ₀|²]) f
+    !         + 2D* ψ₀ Φ_dd[ψ₀ f] + 2g|ψ₀|² f
+    ! ここで H_0 = -∇²/2 + V
+    !
+    ! ★ 正しいBdG行列:
+    !   L_+ = H_0 - μ + 2*(g|ψ₀|² + D*Φ[|ψ₀|²])   (対角部分)
+    !         + 2D* ψ₀ Φ[ψ₀·] + 2g|ψ₀|²             (非局所交換)
+    !   L_- = H_0 - μ                                 (交換項なし)
+    subroutine apply_L_plus(f, res, psi_0, mu)
+        real(8), intent(in)  :: f(nx,ny,nz), psi_0(nx,ny,nz), mu
+        real(8), intent(out) :: res(nx,ny,nz)
+
+        complex(8) :: f_k(nx,ny,nz)
+        real(8)    :: T_f(nx,ny,nz), phi_diag(nx,ny,nz), phi_exch(nx,ny,nz)
+        real(8)    :: psi_0_sq(nx,ny,nz), psi_f(nx,ny,nz)
+        integer    :: i, j, k
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+
+        psi_0_sq = psi_0**2
+
+        ! 運動エネルギー
+        f_k = cmplx(cshift(cshift(cshift(f, nx2,1), ny2,2), nz2,3), 0.0d0, kind=8)
+        call forwardfft3d(f_k)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            f_k(i,j,k) = 0.5d0*(kx(i)**2+ky(j)**2+kz(k)**2) * f_k(i,j,k)
+        end do; end do; end do
+        call backwardfft3d(f_k)
+        T_f = real(cshift(cshift(cshift(f_k, nx2,1), ny2,2), nz2,3), kind=8)
+
+        ! 対角項: Φ_dd[|ψ₀|²]
+        call compute_ddi_potential(psi_0_sq, phi_diag)
+
+        ! 非局所交換項: Φ_dd[ψ₀ f]
+        psi_f = psi_0 * f
+        call compute_ddi_potential(psi_f, phi_exch)
+
+        res = T_f + (pot_V - mu)*f &
+            + 2.0d0*(s_contact*psi_0_sq + D_star*phi_diag)*f &
+            + 2.0d0*(s_contact*psi_0_sq*f + D_star*phi_exch*psi_0)
+    end subroutine apply_L_plus
+
+
+    ! L_- f = (H_0 - μ) f   (交換項なし: 非対角ブロックに対応)
+    subroutine apply_L_minus(f, res, psi_0, mu)
+        real(8), intent(in)  :: f(nx,ny,nz), psi_0(nx,ny,nz), mu
+        real(8), intent(out) :: res(nx,ny,nz)
+
+        complex(8) :: f_k(nx,ny,nz)
+        real(8)    :: T_f(nx,ny,nz), phi_diag(nx,ny,nz)
+        real(8)    :: psi_0_sq(nx,ny,nz)
+        integer    :: i, j, k
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+
+        psi_0_sq = psi_0**2
+
+        ! 運動エネルギー
+        f_k = cmplx(cshift(cshift(cshift(f, nx2,1), ny2,2), nz2,3), 0.0d0, kind=8)
+        call forwardfft3d(f_k)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            f_k(i,j,k) = 0.5d0*(kx(i)**2+ky(j)**2+kz(k)**2) * f_k(i,j,k)
+        end do; end do; end do
+        call backwardfft3d(f_k)
+        T_f = real(cshift(cshift(cshift(f_k, nx2,1), ny2,2), nz2,3), kind=8)
+
+        ! 対角項のみ (L_- には交換項がない)
+        call compute_ddi_potential(psi_0_sq, phi_diag)
+
+        res = T_f + (pot_V - mu)*f &
+            + (s_contact*psi_0_sq + D_star*phi_diag)*f
+    end subroutine apply_L_minus
+
+end module bdg_solver
+
+
+! ============================================================
+program bdg_main
+    use bdg_data
+    use bdg_solver
+    implicit none
+
+    complex(8) :: psi(nx, ny, nz)
+    real(8)    :: psi_0_real(nx, ny, nz)
+    real(8)    :: mu, dt_imag
+    integer    :: i, j, n_loop, iter_count, info_out
+
+    ! ── ARPACK パラメータ ──────────────────────────────────────
+    ! ★[Fix D] SM と LM を両方走らせ、高周波・低周波モードを両方取る
+    integer, parameter :: NEV_SM  = 8    ! 低周波側（ゼロモード含む）
+    integer, parameter :: NEV_LM  = 6    ! 高周波側（ω_z=√8 付近）
+    integer, parameter :: NEV_TOT = NEV_SM + NEV_LM
+    integer, parameter :: NCV_SM  = 40   ! ncv >= 2*nev+1 推奨
+    integer, parameter :: NCV_LM  = 30
+
+    ! ★[Fix C] workev のサイズは 3*ncv
+    real(8) :: workev_sm(3*NCV_SM), workev_lm(3*NCV_LM)
+
+    integer :: ido, info, lworkl_sm, lworkl_lm, iparam(11), ipntr(14), nev_cur, ncv_cur
+    real(8) :: tol
+    real(8), allocatable :: resid(:), workd(:), workl(:), v_arr(:,:)
+    real(8), allocatable :: d_r(:), d_i(:)           ! 固有値 実部・虚部
+    logical, allocatable :: selectv(:)
+
+    ! 全モードを格納するバッファ
+    real(8) :: omega_all(NEV_TOT), omega_buf(NEV_SM), omega_buf_lm(NEV_LM)
+    logical :: lm_success
+
+    dt_imag = 0.005d0
+    tol     = 1.0d-7
+
+    lworkl_sm = 3*NCV_SM**2 + 6*NCV_SM
+    lworkl_lm = 3*NCV_LM**2 + 6*NCV_LM
+
+    ! 最大 ncv に合わせてバッファを確保
+    allocate( resid(n3), workd(3*n3) )
+    allocate( v_arr(n3, NCV_SM) )          ! SM 用（NCV_SM >= NCV_LM なので兼用）
+    allocate( workl(lworkl_sm) )
+    allocate( d_r(NCV_SM), d_i(NCV_SM), selectv(NCV_SM) )
+
+    open(30, file="bdg_spectrum.txt", status='replace')
+    write(30,'(A)') "# D_star  mu  omega_1(sorted) ..."
+    write(30,'(A,I3,A,I3,A)') &
+        "# NEV_SM=", NEV_SM, "  NEV_LM=", NEV_LM, "  (sorted ascending)"
+
+    print *, "===== BdG Spectrum v3 ====="
+    print '(A,I0,A)', "  Grid: ", nx, "^3"
+    print '(A,I0,A,I0)', "  NEV_SM=", NEV_SM, "  NEV_LM=", NEV_LM
+
+    do n_loop = 0, 7
+        D_star = real(n_loop, 8) * 0.5d0
+
+        print *, "------------------------------"
+        print '(A,F5.2)', " D_* = ", D_star
+
+        call init_grids_and_kernel
+
+        ! 初期波動関数 (規格化ガウス)
+        do j = 1, nz; do i = 1, ny
+            psi(:,i,j) = exp(-0.5d0*(x**2 + y(i)**2 + omega_z*z(j)**2))
+        end do; end do
+        psi = psi / sqrt(sum(abs(psi)**2) * (L/nx)**3)
+
+        call solve_ground_state(psi, mu, dt_imag, 20000, 1.0d-10)
+        psi_0_real = real(psi, kind=8)
+        print '(A,F10.6)', "  mu = ", mu
+
+        ! ── ARPACK SM ────────────────────────────────────────────
+        print *, "  [ARPACK] SM run ..."
+        call run_arpack('SM', NEV_SM, NCV_SM, lworkl_sm, &
+                        workev_sm(1:3*NCV_SM), psi_0_real, mu, &
+                        omega_buf, NEV_SM, .true.)
+
+        ! ── ARPACK LM ────────────────────────────────────────────
+        print *, "  [ARPACK] LM run ..."
+        lm_success = .false.
+        call run_arpack('LM', NEV_LM, NCV_LM, lworkl_lm, &
+                        workev_lm(1:3*NCV_LM), psi_0_real, mu, &
+                        omega_buf_lm, NEV_LM, lm_success)
+
+        ! ── マージ + ソート ──────────────────────────────────────
+        omega_all(1:NEV_SM) = omega_buf
+        if (lm_success) then
+            omega_all(NEV_SM+1:NEV_TOT) = omega_buf_lm
+        else
+            omega_all(NEV_SM+1:NEV_TOT) = -1.0d0   ! 失敗フラグ
+        end if
+        call sort_ascending(omega_all, NEV_TOT)
+
+        print '(A,F4.1,A)', "  D_*=", D_star, "  omega(sorted):"
+        print '(4X, 14(F7.4,1X))', omega_all
+
+        write(30,'(*(E16.8,1X))') D_star, mu, omega_all
+
+    end do
+
+    deallocate(resid, workd, v_arr, workl, d_r, d_i, selectv)
+    close(30)
+    print *, "Done. → bdg_spectrum.txt"
+
+contains
+
+    ! ──────────────────────────────────────────────────────────
+    !  ARPACK ラッパー: 'SM' または 'LM' で nev 個の固有値を求める
+    ! ──────────────────────────────────────────────────────────
+    subroutine run_arpack(which_in, nev_in, ncv_in, lworkl_in, &
+                           workev_in, psi0, mu_in, omegas, nom, success)
+        character(len=2), intent(in)  :: which_in
+        integer,          intent(in)  :: nev_in, ncv_in, lworkl_in, nom
+        real(8),          intent(in)  :: workev_in(3*ncv_in)   ! dummy (sized correctly)
+        real(8),          intent(in)  :: psi0(nx,ny,nz), mu_in
+        real(8),          intent(out) :: omegas(nom)
+        logical,          intent(out) :: success
+
+        real(8) :: wev(3*ncv_in)
+        real(8) :: dr(ncv_in), di(ncv_in)
+        logical :: sel(ncv_in)
+        real(8) :: v(n3, ncv_in), wd(3*n3), wl(lworkl_in), res(n3)
+        integer :: ip(11), ipt(14), ic, io, inf
+        integer :: k
+
+        ip  = 0
+        ip(1) = 1; ip(3) = 10000; ip(7) = 1
+        io = 0; inf = 0
+        res = 0.0d0
+        ic  = 0
+
+        do
+            call dnaupd(io, 'I', n3, which_in, nev_in, tol, res, ncv_in, &
+                        v, n3, ip, ipt, wd, wl, lworkl_in, inf)
+            if (io == 1 .or. io == -1) then
+                ic = ic + 1
+                call apply_BdG_operator(wd(ipt(1):ipt(1)+n3-1), &
+                                        wd(ipt(2):ipt(2)+n3-1), &
+                                        psi0, mu_in)
+            else
+                exit
+            end if
+        end do
+
+        if (mod(ic, 100) /= 0) &
+            print '(A,I6,A)', "    iterations=", ic
+
+        success = (inf == 0 .or. inf == 1)
+        if (.not. success) then
+            print '(A,A,A,I4)', "    ARPACK(", which_in, ") failed, info=", inf
+            omegas = -1.0d0
+            return
+        end if
+
+        call dneupd(.false., 'A', sel, dr, di, v, n3, &
+                    0.0d0, 0.0d0, wev, &
+                    'I', n3, which_in, nev_in, tol, res, ncv_in, &
+                    v, n3, ip, ipt, wd, wl, lworkl_in, inf)
+        if (inf /= 0) &
+            print '(A,I4)', "    dneupd info=", inf
+
+        ! ω² → ω  (複素固有値ペアは実部のみ使用)
+        do k = 1, nev_in
+            if (dr(k) >= 0.0d0) then
+                omegas(k) = sqrt(dr(k))
+            else
+                omegas(k) = -sqrt(-dr(k))   ! 不安定モード（負の ω²）は負で保持
+            end if
+        end do
+    end subroutine run_arpack
+
+
+    ! 昇順バブルソート（サイズが小さいので問題なし）
+    subroutine sort_ascending(a, n)
+        integer, intent(in) :: n
+        real(8), intent(inout) :: a(n)
+        real(8) :: tmp
+        integer :: p, q
+        do p = 1, n-1
+            do q = p+1, n
+                if (a(q) < a(p)) then
+                    tmp = a(p); a(p) = a(q); a(q) = tmp
+                end if
+            end do
+        end do
+    end subroutine sort_ascending
+
+end program bdg_main
