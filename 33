@@ -1,0 +1,971 @@
+! ============================================================================
+!  spinor_bdg.f90
+!
+!  スピン1 双極子スピノールBECの Bogoliubov-de Gennes (BdG) 励起スペクトル
+!
+!  目的: edh_rb87.f90 で求めた(あるいは同じ枠組みで求めた)双極子相互作用を
+!        含むスピン1 GP方程式の基底状態 psi0_m(r) (m=+1,0,-1) の周りで線形化し、
+!        励起モード (u_m, v_m) と固有振動数 omega を求める。
+!
+!  ベースにしたコード:
+!    - edh_rb87.f90  : スピン1 GPE (接触 c0,c2 + 双極子平均場), 基底状態探索,
+!                       FFTベースの双極子畳み込み (calc_dipole_field)
+!    - bdg_dipolar.f90 (Ronen et al. PRA 74, 013623 型): スカラー双極子BdGを
+!                       ARPACK (dnaupd/dneupd) で行列フリーに解く手法
+!
+!  この2つを合成し、スピン自由度を持つ BdG 問題を「行列フリー演算子」として
+!  ARPACK (複素版 znaupd/zneupd) に渡して対角化する。
+!
+!  ---------------------------------------------------------------------
+!  【物理: 導出の要点】(詳細は同梱の spinor_bdg_notes.md を参照)
+!
+!  平均場エネルギー汎関数 (Kawaguchi & Ueda, Phys. Rep. 520, 253 (2012) の
+!  規約に準拠):
+!
+!    E[psi] = sum_m ∫ psi_m^* (T + V - p m) psi_m
+!           + (c0/2) ∫ n^2
+!           + (c2/2) ∫ S·S
+!           + (gd/2) ∫∫ f_mu(r) Q_mu,nu(r-r') f_nu(r')
+!
+!    n(r)      = sum_m |psi_m|^2                     (全密度)
+!    S_i(r)    = sum_ab psi_a^* (F_i)_ab psi_b        (局所スピン, i=x,y,z)
+!    f_i(r)    = S_i(r) と同じ定義 (双極子項用のスピン密度)
+!    Q_mu,nu(k)= (4pi/3) cf(|k|) (3 khat_mu khat_nu - delta_mu,nu)   (edh_rb87と同じカーネル)
+!
+!  GPE:  mu psi_m = (T+V-pm) psi_m + c0 n psi_m + c2 (S·F)_m + gd (Beff·F)_m psi の該当項
+!        (edh_rb87.f90 の step_V と同一の局所ハミルトニアン)
+!
+!  線形化: psi_m(r,t) = e^{-i mu t} [ psi0_m(r) + u_m(r) e^{-i omega t}
+!                                              - v_m^*(r) e^{+i omega^* t} ]
+!
+!  得られる BdG 方程式 (m,n はスピン成分 1,2,3 = +1,0,-1):
+!
+!    hbar*omega u_m = sum_n A_mn u_n + sum_n B_mn v_n
+!   -hbar*omega v_m = sum_n A*_mn v_n + sum_n B*_mn u_n
+!
+!  すなわち行列形式 M (u;v) = hbar*omega (u;v), M = [[A, B],[-B*, -A*]]
+!
+!  A, B は energy Hessian (2階汎関数微分):
+!    A_mn = delta E^2 / delta psi_m^* delta psi_n
+!    B_mn = delta E^2 / delta psi_m^* delta psi_n^*
+!
+!  各項への分解 (psi0 は基底状態):
+!
+!   [接触 c0]
+!     A^c0_mn = c0 ( n delta_mn + psi0_m psi0_n^* )
+!     B^c0_mn = c0   psi0_m psi0_n
+!
+!   [スピン交換 c2]  (F_i psi0)_m = sum_b (F_i)_mb psi0_b,  S_i = psi0^dagger F_i psi0
+!     A^c2_mn = c2 [ sum_i (F_i psi0)_m (psi0^dagger F_i)_n + (S·F)_mn ]
+!     B^c2_mn = c2   sum_i (F_i psi0)_m (F_i psi0)_n
+!
+!   [双極子 gd] (非局所; Beff_gs は基底状態から計算した有効磁場, calc_dipole_field と同じ)
+!     A^dd_mn(r) = gd (Beff_gs(r)·F)_mn      <- 局所部分
+!                + gd (F_i psi0(r))_m * conv[Q_ij, chi_j^{(psi0,·)}](r)  <- 非局所部分 (下記)
+!     B^dd_mn(r) = gd (F_i psi0(r))_m * conv[Q_ij, chi_j^{(·,psi0)}](r)  <- 非局所部分のみ
+!
+!     ここで chi_j^{(A,B)}(r) = sum_ab A_a(r)^* (F_j)_ab B_b(r) は「交差スピン密度」で、
+!     A=B=psi0 のとき通常のスピン密度 S_j に一致する。行列フリー演算子では、
+!     入力ベクトル w に対して chi_j^{(psi0,w)}, chi_j^{(w^*,psi0)} を作り、
+!     edh_rb87.f90 の calc_dipole_field と同じ FFT 畳み込みルーチンを再利用して
+!     Beff を計算する (cross_spin_beff サブルーチン)。
+!
+!  この演算子 M を ARPACK の znaupd/zneupd (複素非対称 Arnoldi法) に渡し、
+!  低エネルギー励起モード omega を求める。
+!  (bdg_dipolar.f90 のスカラー版では実基底状態を仮定して omega^2 の実対称問題
+!   (L- L+ trick, Ronen et al. 2006) に帰着させていたが、本コードは一般の
+!   (複素/渦を含む) 基底状態にも対応できるよう、u,v を複素のまま扱う
+!   フル BdG (6*n3 次元, 複素非対称) として実装した。psi0 が実かつ渦なしの場合は
+!   結果は自動的に L-L+ trick と同じ実固有値 omega^2 に帰着するはずなので、
+!   その整合性を検証に使うとよい (spinor_bdg_notes.md 参照)。)
+!
+!  ---------------------------------------------------------------------
+!  【参考文献】(詳しくは spinor_bdg_notes.md)
+!    [1] S.-X. Deng, T. Shi, S. Yi, "Spin excitations in dipolar spin-1
+!        condensates," Phys. Rev. A 102, 013305 (2020).   <- 最も直接的な先行研究
+!    [2] J. A. M. Huhtamaki, P. Kuopanportti, "Elementary excitations in
+!        dipolar spin-1 Bose-Einstein condensates," Phys. Rev. A 84,
+!        043638 (2011); arXiv:1107.2061.
+!    [3] Y. Kawaguchi, M. Ueda, "Spinor Bose-Einstein condensates,"
+!        Phys. Rep. 520, 253 (2012); arXiv:1001.2072.  (BdG形式の一般論, Sec.5)
+!    [4] S. Ronen, D. C. E. Bortolotti, J. L. Bohn, "Bogoliubov modes of a
+!        dipolar condensate in a cylindrical trap," Phys. Rev. A 74,
+!        013623 (2006).  (スカラー双極子BdGの数値手法; bdg_dipolar.f90の元)
+!    [5] K. Gawryluk, M. Brewczyk, K. Bongs, M. Gajda, "Resonant
+!        Einstein-de Haas effect in a rubidium condensate," Phys. Rev.
+!        Lett. 99, 130401 (2007).  (edh_rb87.f90 の基礎)
+!    [6] Y. Kawaguchi, H. Saito, M. Ueda, "Einstein-de Haas effect in
+!        dipolar Bose-Einstein condensates," Phys. Rev. Lett. 96, 080405
+!        (2006).
+!    [7] S. Yi, H. Pu, "Spontaneous spin textures in dipolar spinor
+!        condensates," Phys. Rev. Lett. 97, 020401 (2006);
+!        arXiv:cond-mat/0606099.  (基底状態相図; BdGの初期状態の参考)
+!    [8] Science 2026 (Jul 2026 online), "Observation of the Einstein-de
+!        Haas effect in a Bose-Einstein condensate" — EdH効果の実験的観測。
+!        本テーマの実験的背景として発表の導入に使える。
+! ============================================================================
+
+module sbdg_data
+    use fourier, only: fourier_ini3, forwardfft3d, backwardfft3d
+    implicit none
+
+    integer, parameter :: nx = 32, ny = 32, nz = 32
+    integer, parameter :: n3 = nx*ny*nz
+    integer, parameter :: ncomp = 3          ! mF = +1, 0, -1  (index 1,2,3)
+
+    real(8), parameter :: L     = 16.0d0
+    real(8), parameter :: R_cut = L/2.0d0
+    real(8), parameter :: omr   = 1.0d0
+    real(8), parameter :: omz   = 1.0d0
+
+    ! --- 相互作用定数 ---
+    ! 特定の原子種 (87Rb等) を想定せず、DDI自体が不安定性を引き起こすか
+    ! どうかをクリーンに見るためのモデル系とする。
+    !   c2_val > 0 : "polar相"を安定化する側 (反強磁性的) のスピン交換相互作用。
+    !                DDIなし (gd_val=0) では磁化ゼロの polar 状態が動的に安定
+    !                であることが前提 (87Rb のような強磁性 c2<0 だと DDI が
+    !                なくても不安定になってしまい、DDIの効果を切り分けられない)。
+    !   Bfield = 0  : 線形ゼーマン項は入れない (EdH効果のような磁場駆動ではなく、
+    !                 DDIそのものによる自発的不安定性を見たいため)。
+    !   gd_val      : 走査パラメータ。0から増やして、どこで動的不安定性
+    !                 (Im(omega)>0 の固有モード) が現れるかを調べる。
+    real(8), parameter :: c0_val =  1000.0d0
+    real(8), parameter :: c2_val =    50.0d0
+    real(8) :: gd_val = 0.0d0                 ! 走査パラメータ。main のループで上書きされる。
+
+    real(8) :: Bfield = 0.0d0                 ! 線形ゼーマン項 (このモデル系では0に固定)
+
+    ! --- グリッド ---
+    real(8) :: xg(nx), yg(ny), zg(nz)
+    real(8) :: kx(nx), ky(ny), kz(nz)
+    real(8) :: pot(nx,ny,nz)
+    real(8) :: dip_kernel(n3)                 ! 等方カットオフ因子 cf(|k|), edh_rb87と同じ
+
+    ! --- スピン1 行列 (F_x, F_y, F_z), index (alpha,beta,i) i=1:x,2:y,3:z ---
+    complex(8) :: Fmat(3,3,3)
+
+    ! --- 基底状態とそこから作る補助場 (main で計算してセットする) ---
+    complex(8) :: psi0(nx,ny,nz,ncomp)
+    real(8)    :: mu_chem
+    complex(8) :: Fpsi0(nx,ny,nz,ncomp,3)     ! (F_i psi0)_m  (m=1..3, i=1..3)
+    real(8)    :: n0_dens(nx,ny,nz)           ! n(r) = sum_m |psi0_m|^2
+    complex(8) :: Beff_gs_x(nx,ny,nz), Beff_gs_y(nx,ny,nz), Beff_gs_z(nx,ny,nz)
+
+    ! --- 南部-Goldstoneモードのデフレーション用 ---
+    ! BdG演算子 M は粒子数保存(U(1)対称性)のため omega=0 に厳密なゼロ
+    ! モード (u,v)=(psi0,-psi0) を持つが、実はこの点で M は対角化不可能
+    ! (ジョルダンブロックを持つ)ことが知られている(Castin, "Basic tools
+    ! for degenerate Fermi gases" 等の教科書的議論を参照)。この非対角化可能な
+    ! 縮退のせいで、シフトインバートなしのArnoldi法(ARPACKのznaupd/zneupd)
+    ! は 'SM' ターゲットで収束が極端に遅くなったり、内部で特異な固有ベクトル
+    ! 構成に失敗してクラッシュしたりすることがある。既知のゼロモードは
+    ! 物理的に自明(単なるU(1)位相の生成子)なので、あらかじめ演算子から
+    ! 射影して取り除く(デフレーション)ことで、ARPACKが探索する部分空間を
+    ! 健全にする。
+    integer, parameter :: ND_BDG = 6*n3
+    complex(8) :: goldstone_vec(ND_BDG)
+    logical    :: goldstone_ready = .false.
+
+contains
+
+    subroutine sbdg_init()
+        real(8) :: pi, s2, dx, dy, dz, ksq, u
+        integer :: i, j, k, idx
+
+        pi = acos(-1.0d0)
+        s2 = sqrt(2.0d0)
+        dx = L/nx;  dy = L/ny;  dz = L/nz
+
+        do i=1,nx;  xg(i) = dx*(i-1) - L/2.0d0;  end do
+        do j=1,ny;  yg(j) = dy*(j-1) - L/2.0d0;  end do
+        do k=1,nz;  zg(k) = dz*(k-1) - L/2.0d0;  end do
+
+        do i=1,nx
+            kx(i) = 2.0d0*pi/L * merge(real(i-1,8), real(i-1-nx,8), i<=nx/2+1)
+        end do
+        do j=1,ny
+            ky(j) = 2.0d0*pi/L * merge(real(j-1,8), real(j-1-ny,8), j<=ny/2+1)
+        end do
+        do k=1,nz
+            kz(k) = 2.0d0*pi/L * merge(real(k-1,8), real(k-1-nz,8), k<=nz/2+1)
+        end do
+
+        do k=1,nz;  do j=1,ny;  do i=1,nx
+            pot(i,j,k) = 0.5d0*(omr**2*(xg(i)**2+yg(j)**2) + omz**2*zg(k)**2)
+        end do;  end do;  end do
+
+        do k=1,nz;  do j=1,ny;  do i=1,nx
+            idx = (k-1)*nx*ny + (j-1)*nx + i
+            ksq = kx(i)**2 + ky(j)**2 + kz(k)**2
+            if (ksq < 1.0d-14) then
+                dip_kernel(idx) = 0.0d0
+            else
+                u = sqrt(ksq)*R_cut
+                dip_kernel(idx) = 1.0d0 + 3.0d0*cos(u)/u**2 - 3.0d0*sin(u)/u**3
+            end if
+        end do;  end do;  end do
+
+        call fourier_ini3(nx, ny, nz)
+
+        ! --- スピン1 行列 F_x, F_y, F_z (index 1=+1,2=0,3=-1) ---
+        Fmat = cmplx(0.0d0, 0.0d0, 8)
+        ! F_z = diag(1,0,-1)
+        Fmat(1,1,3) = cmplx( 1.0d0, 0.0d0, 8)
+        Fmat(3,3,3) = cmplx(-1.0d0, 0.0d0, 8)
+        ! F_x = (1/sqrt2)*[[0,1,0],[1,0,1],[0,1,0]]
+        Fmat(1,2,1) = cmplx(1.0d0/s2, 0.0d0, 8)
+        Fmat(2,1,1) = cmplx(1.0d0/s2, 0.0d0, 8)
+        Fmat(2,3,1) = cmplx(1.0d0/s2, 0.0d0, 8)
+        Fmat(3,2,1) = cmplx(1.0d0/s2, 0.0d0, 8)
+        ! F_y = (1/sqrt2)*[[0,-i,0],[i,0,-i],[0,i,0]]
+        Fmat(1,2,2) = cmplx(0.0d0, -1.0d0/s2, 8)
+        Fmat(2,1,2) = cmplx(0.0d0,  1.0d0/s2, 8)
+        Fmat(2,3,2) = cmplx(0.0d0, -1.0d0/s2, 8)
+        Fmat(3,2,2) = cmplx(0.0d0,  1.0d0/s2, 8)
+
+        print *, "  [sbdg_init] Grid:", nx, "x", ny, "x", nz, "  L=", L
+        print '(A,3F10.2)', "  [sbdg_init] c0, c2, gd =", c0_val, c2_val, gd_val
+
+    end subroutine sbdg_init
+
+end module sbdg_data
+
+
+! ============================================================================
+module sbdg_solver
+    use sbdg_data
+    use fourier, only: fourier_ini3, forwardfft3d, backwardfft3d
+    implicit none
+
+contains
+
+    ! ------------------------------------------------------------------
+    !  正規化
+    ! ------------------------------------------------------------------
+    subroutine normalize(Psi)
+        complex(8), intent(inout) :: Psi(nx,ny,nz,ncomp)
+        real(8) :: dV, nr
+        integer :: a
+        dV = (L/nx)*(L/ny)*(L/nz)
+        nr = 0.0d0
+        do a=1,ncomp
+            nr = nr + sum(abs(Psi(:,:,:,a))**2)
+        end do
+        Psi = Psi / sqrt(nr*dV)
+    end subroutine normalize
+
+
+    ! ------------------------------------------------------------------
+    !  一般化された交差スピン密度の双極子畳み込み
+    !
+    !  chi_i(r) = sum_ab conjg(chiA_a(r)) * (F_i)_ab * chiB_b(r)   (i=x,y,z)
+    !  Beff_i(r) = F^{-1}[ Q_ij(k) * F[chi_j](k) ]
+    !
+    !  chiA=chiB=psi0 のとき、edh_rb87.f90 の calc_dipole_field と同じ
+    !  (基底状態の有効磁場 = 通常のスピン密度からの双極子場)
+    ! ------------------------------------------------------------------
+    subroutine cross_spin_beff(chiA, chiB, Bx, By, Bz)
+        complex(8), intent(in)  :: chiA(nx,ny,nz,ncomp), chiB(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: Bx(nx,ny,nz), By(nx,ny,nz), Bz(nx,ny,nz)
+
+        complex(8) :: chi_x(nx,ny,nz), chi_y(nx,ny,nz), chi_z(nx,ny,nz)
+        complex(8) :: ftx(n3), fty(n3), ftz(n3), tmp(n3)
+        complex(8) :: buf(nx,ny,nz)
+        real(8) :: ksq, kxh, kyh, kzh, fpi3
+        integer :: i, j, k, idx, a, b
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+
+        fpi3 = 4.0d0*acos(-1.0d0)/3.0d0
+
+        chi_x = cmplx(0.0d0,0.0d0,8); chi_y = chi_x; chi_z = chi_x
+        do b=1,ncomp; do a=1,ncomp
+            chi_x = chi_x + conjg(chiA(:,:,:,a))*Fmat(a,b,1)*chiB(:,:,:,b)
+            chi_y = chi_y + conjg(chiA(:,:,:,a))*Fmat(a,b,2)*chiB(:,:,:,b)
+            chi_z = chi_z + conjg(chiA(:,:,:,a))*Fmat(a,b,3)*chiB(:,:,:,b)
+        end do; end do
+
+        buf = cshift(cshift(cshift(chi_x, nx2,1), ny2,2), nz2,3)
+        ftx = reshape(buf, [n3]);  call forwardfft3d(ftx)
+        buf = cshift(cshift(cshift(chi_y, nx2,1), ny2,2), nz2,3)
+        fty = reshape(buf, [n3]);  call forwardfft3d(fty)
+        buf = cshift(cshift(cshift(chi_z, nx2,1), ny2,2), nz2,3)
+        ftz = reshape(buf, [n3]);  call forwardfft3d(ftz)
+
+        ! Bx
+        tmp = cmplx(0.0d0,0.0d0,8)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            idx = (k-1)*nx*ny + (j-1)*nx + i
+            ksq = kx(i)**2+ky(j)**2+kz(k)**2
+            if (ksq > 1.0d-14) then
+                kxh=kx(i)/sqrt(ksq); kyh=ky(j)/sqrt(ksq); kzh=kz(k)/sqrt(ksq)
+                tmp(idx) = fpi3*dip_kernel(idx)*( (3.0d0*kxh*kxh-1.0d0)*ftx(idx) &
+                         + 3.0d0*kxh*kyh*fty(idx) + 3.0d0*kxh*kzh*ftz(idx) )
+            end if
+        end do; end do; end do
+        call backwardfft3d(tmp)
+        buf = reshape(tmp, [nx,ny,nz])
+        Bx = cshift(cshift(cshift(buf, nx2,1), ny2,2), nz2,3)
+
+        ! By
+        tmp = cmplx(0.0d0,0.0d0,8)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            idx = (k-1)*nx*ny + (j-1)*nx + i
+            ksq = kx(i)**2+ky(j)**2+kz(k)**2
+            if (ksq > 1.0d-14) then
+                kxh=kx(i)/sqrt(ksq); kyh=ky(j)/sqrt(ksq); kzh=kz(k)/sqrt(ksq)
+                tmp(idx) = fpi3*dip_kernel(idx)*( 3.0d0*kyh*kxh*ftx(idx) &
+                         + (3.0d0*kyh*kyh-1.0d0)*fty(idx) + 3.0d0*kyh*kzh*ftz(idx) )
+            end if
+        end do; end do; end do
+        call backwardfft3d(tmp)
+        buf = reshape(tmp, [nx,ny,nz])
+        By = cshift(cshift(cshift(buf, nx2,1), ny2,2), nz2,3)
+
+        ! Bz
+        tmp = cmplx(0.0d0,0.0d0,8)
+        do k=1,nz; do j=1,ny; do i=1,nx
+            idx = (k-1)*nx*ny + (j-1)*nx + i
+            ksq = kx(i)**2+ky(j)**2+kz(k)**2
+            if (ksq > 1.0d-14) then
+                kxh=kx(i)/sqrt(ksq); kyh=ky(j)/sqrt(ksq); kzh=kz(k)/sqrt(ksq)
+                tmp(idx) = fpi3*dip_kernel(idx)*( 3.0d0*kzh*kxh*ftx(idx) &
+                         + 3.0d0*kzh*kyh*fty(idx) + (3.0d0*kzh*kzh-1.0d0)*ftz(idx) )
+            end if
+        end do; end do; end do
+        call backwardfft3d(tmp)
+        buf = reshape(tmp, [nx,ny,nz])
+        Bz = cshift(cshift(cshift(buf, nx2,1), ny2,2), nz2,3)
+
+    end subroutine cross_spin_beff
+
+
+    ! ------------------------------------------------------------------
+    !  基底状態用の局所ハミルトニアン (edh_rb87.f90 の calc_dipole_field 相当)
+    !  ここでは cross_spin_beff(psi,psi) を呼ぶだけ
+    ! ------------------------------------------------------------------
+    subroutine calc_dipole_field_gs(Psi, dip_field)
+        complex(8), intent(in)  :: Psi(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: dip_field(nx,ny,nz,3,3)
+        complex(8) :: Bx(nx,ny,nz), By(nx,ny,nz), Bz(nx,ny,nz)
+        real(8) :: s2
+        integer :: a, b, i
+        s2 = sqrt(2.0d0)
+        call cross_spin_beff(Psi, Psi, Bx, By, Bz)
+        dip_field = cmplx(0.0d0,0.0d0,8)
+        do b=1,ncomp; do a=1,ncomp
+            dip_field(:,:,:,a,b) = gd_val*( Fmat(a,b,1)*Bx + Fmat(a,b,2)*By + Fmat(a,b,3)*Bz )
+        end do; end do
+    end subroutine calc_dipole_field_gs
+
+
+    ! ------------------------------------------------------------------
+    !  T ステップ (運動エネルギー, split-operator)
+    ! ------------------------------------------------------------------
+    subroutine step_T(Psi, dt, is_real)
+        complex(8), intent(inout) :: Psi(nx,ny,nz,ncomp)
+        real(8), intent(in) :: dt
+        logical, intent(in) :: is_real
+        complex(8) :: buf(nx,ny,nz), buf1d(n3), kfac(n3)
+        real(8) :: ksq
+        integer :: a, i, j, k, idx
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+
+        do k=1,nz; do j=1,ny; do i=1,nx
+            idx=(k-1)*nx*ny+(j-1)*nx+i
+            ksq = kx(i)**2+ky(j)**2+kz(k)**2
+            if (is_real) then
+                kfac(idx) = exp(cmplx(0.0d0, -0.5d0*ksq*dt*0.5d0, 8))
+            else
+                kfac(idx) = cmplx(exp(-0.5d0*ksq*dt*0.5d0), 0.0d0, 8)
+            end if
+        end do; end do; end do
+
+        do a=1,ncomp
+            buf = cshift(cshift(cshift(Psi(:,:,:,a), nx2,1), ny2,2), nz2,3)
+            buf1d = reshape(buf, [n3])
+            call forwardfft3d(buf1d)
+            buf1d = buf1d*kfac
+            call backwardfft3d(buf1d)
+            buf = reshape(buf1d, [nx,ny,nz])
+            Psi(:,:,:,a) = cshift(cshift(cshift(buf, nx2,1), ny2,2), nz2,3)
+        end do
+    end subroutine step_T
+
+
+    ! ------------------------------------------------------------------
+    !  V ステップ (局所ハミルトニアンの対角化伝搬, edh_rb87.f90 の step_V と同じ)
+    ! ------------------------------------------------------------------
+    subroutine step_V(Psi, dt, is_real)
+        complex(8), intent(inout) :: Psi(nx,ny,nz,ncomp)
+        real(8), intent(in) :: dt
+        logical, intent(in) :: is_real
+
+        real(8)    :: nt(nx,ny,nz), Fzd(nx,ny,nz)
+        complex(8) :: Fpd(nx,ny,nz)
+        complex(8) :: dip_field(nx,ny,nz,3,3)
+        complex(8) :: Hloc(3,3), evec(3,3), ps(3), pe(3), phase
+        real(8)    :: ev(3), s2, n_local
+        integer :: i,j,k
+
+        s2 = sqrt(2.0d0)
+        nt  = abs(Psi(:,:,:,1))**2 + abs(Psi(:,:,:,2))**2 + abs(Psi(:,:,:,3))**2
+        Fzd = abs(Psi(:,:,:,1))**2 - abs(Psi(:,:,:,3))**2
+        Fpd = s2*(conjg(Psi(:,:,:,1))*Psi(:,:,:,2) + conjg(Psi(:,:,:,2))*Psi(:,:,:,3))
+
+        call calc_dipole_field_gs(Psi, dip_field)
+
+        do k=1,nz; do j=1,ny; do i=1,nx
+            ps = Psi(i,j,k,:)
+            n_local = nt(i,j,k)
+
+            Hloc = cmplx(0.0d0,0.0d0,8)
+            Hloc(1,2) = c2_val*conjg(Fpd(i,j,k))*0.5d0
+            Hloc(2,1) = conjg(Hloc(1,2))
+            Hloc(2,3) = c2_val*conjg(Fpd(i,j,k))*0.5d0
+            Hloc(3,2) = conjg(Hloc(2,3))
+            Hloc(1,1) = Hloc(1,1) + c2_val*Fzd(i,j,k) + pot(i,j,k) + c0_val*n_local + Bfield
+            Hloc(2,2) = Hloc(2,2) + pot(i,j,k) + c0_val*n_local
+            Hloc(3,3) = Hloc(3,3) - c2_val*Fzd(i,j,k) + pot(i,j,k) + c0_val*n_local - Bfield
+
+            Hloc = Hloc + dip_field(i,j,k,:,:)
+
+            call diag3(Hloc, ev, evec)
+            pe = matmul(conjg(transpose(evec)), ps)
+            if (is_real) then
+                pe(1) = pe(1)*exp(cmplx(0.0d0,-ev(1)*dt,8))
+                pe(2) = pe(2)*exp(cmplx(0.0d0,-ev(2)*dt,8))
+                pe(3) = pe(3)*exp(cmplx(0.0d0,-ev(3)*dt,8))
+            else
+                pe(1) = pe(1)*cmplx(exp(-ev(1)*dt),0.0d0,8)
+                pe(2) = pe(2)*cmplx(exp(-ev(2)*dt),0.0d0,8)
+                pe(3) = pe(3)*cmplx(exp(-ev(3)*dt),0.0d0,8)
+            end if
+            Psi(i,j,k,:) = matmul(evec, pe)
+        end do; end do; end do
+    end subroutine step_V
+
+
+    subroutine diag3(A, ev, evec)
+        complex(8), intent(in)  :: A(3,3)
+        real(8),    intent(out) :: ev(3)
+        complex(8), intent(out) :: evec(3,3)
+        complex(8) :: work(18)
+        real(8)    :: rwork(9)
+        integer    :: info
+        evec = A
+        call zheev('V','L', 3, evec, 3, ev, work, 18, rwork, info)
+        if (info /= 0) write(*,'(A,I4)') "  [WARN] ZHEEV info=", info
+    end subroutine diag3
+
+
+    ! ------------------------------------------------------------------
+    !  虚時間発展による基底状態探索 (edh_rb87.f90 と同じ)
+    ! ------------------------------------------------------------------
+    subroutine ground_state(Psi, dt, maxn, eps, mu_out)
+        complex(8), intent(inout) :: Psi(nx,ny,nz,ncomp)
+        real(8), intent(in) :: dt, eps
+        integer, intent(in) :: maxn
+        real(8), intent(out) :: mu_out
+        complex(8) :: Pold(nx,ny,nz,ncomp)
+        real(8) :: dV, delta
+        integer :: nstep, a
+
+        dV = (L/nx)*(L/ny)*(L/nz)
+        nstep = 0; delta = eps*10.0d0
+
+        print *, "  [GS] Imaginary-time evolution..."
+        do while (delta >= eps .and. nstep < maxn)
+            nstep = nstep + 1
+            Pold = Psi
+            call step_T(Psi, dt, .false.)
+            call step_V(Psi, dt, .false.)
+            call step_T(Psi, dt, .false.)
+            call normalize(Psi)
+            if (mod(nstep,1000) == 0) then
+                delta = 0.0d0
+                do a=1,ncomp
+                    delta = delta + sum(abs(Psi(:,:,:,a)-Pold(:,:,:,a))**2)
+                end do
+                delta = delta*dV/dt
+                if (mod(nstep,2000) == 0) then
+                    print '(A,I7,A,ES9.2,A,3F7.4)', "    n=",nstep,"  d=",delta,"  pop=", &
+                        (sum(abs(Psi(:,:,:,a))**2)*dV, a=1,3)
+                end if
+            end if
+        end do
+        print '(A,I7,A,ES9.2)', "  [GS] DONE n=",nstep,"  d=",delta
+
+        ! 化学ポテンシャルを評価: mu = <psi| H_loc + T |psi> (簡易: エネルギー期待値からではなく
+        ! 実時間安定性で使う近似 mu は下の一様推定で十分; 厳密評価が必要なら
+        ! bdg_solver.f90 の solve_ground_state と同様の運動量空間での評価を追加すること)
+        mu_out = estimate_mu(Psi)
+    end subroutine ground_state
+
+
+    ! ------------------------------------------------------------------
+    !  化学ポテンシャルの評価: mu = ∫ psi^† H_GP psi dV  (H_GP = GPEの右辺演算子)
+    ! ------------------------------------------------------------------
+    function estimate_mu(Psi) result(mu)
+        complex(8), intent(in) :: Psi(nx,ny,nz,ncomp)
+        real(8) :: mu
+        complex(8) :: Hpsi(nx,ny,nz,ncomp)
+        real(8) :: dV
+        integer :: a
+        call apply_GP_operator(Psi, Hpsi)
+        dV = (L/nx)*(L/ny)*(L/nz)
+        mu = 0.0d0
+        do a=1,ncomp
+            mu = mu + real(sum(conjg(Psi(:,:,:,a))*Hpsi(:,:,:,a)), kind=8)
+        end do
+        mu = mu*dV
+    end function estimate_mu
+
+
+    ! ------------------------------------------------------------------
+    !  H_GP psi = (T+V-pm)psi + c0 n psi + c2 (S·F psi) + gd (Beff_gs·F psi)
+    !  (Bfield 項も含む。BdGの mu はこの演算子の期待値として定義する)
+    ! ------------------------------------------------------------------
+    subroutine apply_GP_operator(Psi, out)
+        complex(8), intent(in)  :: Psi(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: out(nx,ny,nz,ncomp)
+        complex(8) :: Tpsi(nx,ny,nz,ncomp)
+        real(8)    :: nt(nx,ny,nz), Fzd(nx,ny,nz)
+        complex(8) :: Fpd(nx,ny,nz), dip_field(nx,ny,nz,3,3)
+        real(8) :: s2
+        integer :: a, b, i,j,k
+
+        s2 = sqrt(2.0d0)
+        call apply_kinetic(Psi, Tpsi)
+
+        nt  = abs(Psi(:,:,:,1))**2 + abs(Psi(:,:,:,2))**2 + abs(Psi(:,:,:,3))**2
+        Fzd = abs(Psi(:,:,:,1))**2 - abs(Psi(:,:,:,3))**2
+        Fpd = s2*(conjg(Psi(:,:,:,1))*Psi(:,:,:,2) + conjg(Psi(:,:,:,2))*Psi(:,:,:,3))
+        call calc_dipole_field_gs(Psi, dip_field)
+
+        out(:,:,:,1) = Tpsi(:,:,:,1) + (pot + c0_val*nt + Bfield + c2_val*Fzd)*Psi(:,:,:,1) &
+                     + c2_val*conjg(Fpd)*0.5d0*Psi(:,:,:,2)
+        out(:,:,:,2) = Tpsi(:,:,:,2) + (pot + c0_val*nt)*Psi(:,:,:,2) &
+                     + c2_val*Fpd*0.5d0*Psi(:,:,:,1) + c2_val*conjg(Fpd)*0.5d0*Psi(:,:,:,3)
+        out(:,:,:,3) = Tpsi(:,:,:,3) + (pot + c0_val*nt - Bfield - c2_val*Fzd)*Psi(:,:,:,3) &
+                     + c2_val*Fpd*0.5d0*Psi(:,:,:,2)
+
+        do b=1,ncomp; do a=1,ncomp
+            out(:,:,:,a) = out(:,:,:,a) + dip_field(:,:,:,a,b)*Psi(:,:,:,b)
+        end do; end do
+    end subroutine apply_GP_operator
+
+
+    ! ------------------------------------------------------------------
+    !  純粋な運動エネルギー演算子 T = -nabla^2/2  (トラップ・muは含まない)
+    ! ------------------------------------------------------------------
+    subroutine apply_kinetic(chi, out)
+        complex(8), intent(in)  :: chi(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: out(nx,ny,nz,ncomp)
+        complex(8) :: buf(nx,ny,nz), buf1d(n3)
+        integer :: a,i,j,k,idx
+        integer, parameter :: nx2=nx/2, ny2=ny/2, nz2=nz/2
+        real(8) :: ksq
+
+        do a=1,ncomp
+            buf = cshift(cshift(cshift(chi(:,:,:,a), nx2,1), ny2,2), nz2,3)
+            buf1d = reshape(buf, [n3])
+            call forwardfft3d(buf1d)
+            do k=1,nz; do j=1,ny; do i=1,nx
+                idx=(k-1)*nx*ny+(j-1)*nx+i
+                ksq = kx(i)**2+ky(j)**2+kz(k)**2
+                buf1d(idx) = 0.5d0*ksq*buf1d(idx)
+            end do; end do; end do
+            call backwardfft3d(buf1d)
+            buf = reshape(buf1d, [nx,ny,nz])
+            out(:,:,:,a) = cshift(cshift(cshift(buf, nx2,1), ny2,2), nz2,3)
+        end do
+    end subroutine apply_kinetic
+
+
+    ! ------------------------------------------------------------------
+    !  基底状態が求まった後に1度だけ呼ぶ: Fpsi0, n0_dens, Beff_gs を準備
+    ! ------------------------------------------------------------------
+    subroutine precompute_gs_fields()
+        integer :: a,b,i
+        n0_dens = 0.0d0
+        do a=1,ncomp
+            n0_dens = n0_dens + abs(psi0(:,:,:,a))**2
+        end do
+        Fpsi0 = cmplx(0.0d0,0.0d0,8)
+        do i=1,3
+            do a=1,ncomp; do b=1,ncomp
+                Fpsi0(:,:,:,a,i) = Fpsi0(:,:,:,a,i) + Fmat(a,b,i)*psi0(:,:,:,b)
+            end do; end do
+        end do
+        call cross_spin_beff(psi0, psi0, Beff_gs_x, Beff_gs_y, Beff_gs_z)
+        call build_goldstone_vector()
+    end subroutine precompute_gs_fields
+
+
+    ! ------------------------------------------------------------------
+    !  南部-Goldstoneモード (u,v)=(psi0,-psi0) を ND_BDG 次元ベクトルとして
+    !  平坦化し、標準内積で規格化して goldstone_vec に保存する。
+    !
+    !  符号に関する注意 (2026/07 修正): 零モード条件 0=Au+Bv, 0=A*v+B*u に
+    !  (u,v)=(psi0,-psi0) を代入すると Au+Bv=(A-B)psi0=L_- psi0=0 となり、
+    !  これはGPEの定常解の条件 (H0-mu+c0 n)psi0=0 そのものなので厳密に
+    !  成立する。(u,v)=(psi0,+psi0) では (A+B)psi0=L_+ psi0=2c0 n psi0 != 0
+    !  となり零モードにならない。以前のバージョンは符号を誤っており
+    !  (+psi0 にしていた)、デフレーションが誤った方向に対して行われる
+    !  ためARPACKが本来の物理的な部分空間を正しく探索できずに極端な
+    !  収束不全・クラッシュを起こしていた。
+    !  (ARPACK の bmat='I' は普通のユークリッド内積を使うので、規格化も
+    !   dV の重みなしの単純な sum |.|^2 で行う)
+    ! ------------------------------------------------------------------
+    subroutine build_goldstone_vector()
+        integer :: a, off
+        real(8) :: nrm
+        do a=1,ncomp
+            off = (a-1)*n3
+            goldstone_vec(off+1:off+n3) = reshape(psi0(:,:,:,a), [n3])
+            off = (ncomp+a-1)*n3
+            goldstone_vec(off+1:off+n3) = -reshape(psi0(:,:,:,a), [n3])
+        end do
+        nrm = sqrt(sum(abs(goldstone_vec)**2))
+        if (nrm > 1.0d-300) goldstone_vec = goldstone_vec / nrm
+        goldstone_ready = .true.
+    end subroutine build_goldstone_vector
+
+
+    ! ------------------------------------------------------------------
+    !  A 演算子: [A chi]_m(r) = 局所項 + gd の非局所項 + (T+V-mu) chi_m
+    ! ------------------------------------------------------------------
+    subroutine apply_A(chi, out)
+        complex(8), intent(in)  :: chi(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: out(nx,ny,nz,ncomp)
+        complex(8) :: Tchi(nx,ny,nz,ncomp)
+        complex(8) :: psidag_chi(nx,ny,nz)          ! sum_n conjg(psi0_n) chi_n
+        complex(8) :: Sx(nx,ny,nz), Sy(nx,ny,nz), Sz(nx,ny,nz)
+        complex(8) :: psidagFchi(nx,ny,nz,3)         ! (psi0^dagger F_i chi) for i=1,2,3
+        complex(8) :: Bx(nx,ny,nz), By(nx,ny,nz), Bz(nx,ny,nz)
+        integer :: a,b,i
+
+        call apply_kinetic(chi, Tchi)
+
+        psidag_chi = cmplx(0.0d0,0.0d0,8)
+        do a=1,ncomp
+            psidag_chi = psidag_chi + conjg(psi0(:,:,:,a))*chi(:,:,:,a)
+        end do
+
+        Sz = cmplx(abs(psi0(:,:,:,1))**2 - abs(psi0(:,:,:,3))**2, 0.0d0, 8)
+        Sx = cmplx(0.0d0,0.0d0,8); Sy = Sx
+        do i=1,3
+            psidagFchi(:,:,:,i) = cmplx(0.0d0,0.0d0,8)
+            do a=1,ncomp; do b=1,ncomp
+                psidagFchi(:,:,:,i) = psidagFchi(:,:,:,i) + conjg(psi0(:,:,:,a))*Fmat(a,b,i)*chi(:,:,:,b)
+            end do; end do
+        end do
+        ! Sx, Sy from psi0 itself (i=1,2 with chi->psi0)
+        do a=1,ncomp; do b=1,ncomp
+            Sx = Sx + conjg(psi0(:,:,:,a))*Fmat(a,b,1)*psi0(:,:,:,b)
+            Sy = Sy + conjg(psi0(:,:,:,a))*Fmat(a,b,2)*psi0(:,:,:,b)
+        end do; end do
+
+        call cross_spin_beff(psi0, chi, Bx, By, Bz)
+
+        do a=1,ncomp
+            out(:,:,:,a) = Tchi(:,:,:,a) + (pot - mu_chem)*chi(:,:,:,a)
+
+            ! c0
+            out(:,:,:,a) = out(:,:,:,a) + c0_val*( n0_dens*chi(:,:,:,a) + psi0(:,:,:,a)*psidag_chi )
+
+            ! c2:  sum_i (F_i psi0)_a * (psi0^dag F_i chi)  +  (S·F chi)_a
+            do i=1,3
+                out(:,:,:,a) = out(:,:,:,a) + c2_val*Fpsi0(:,:,:,a,i)*psidagFchi(:,:,:,i)
+            end do
+            do b=1,ncomp
+                out(:,:,:,a) = out(:,:,:,a) + c2_val*( Sx*Fmat(a,b,1) + Sy*Fmat(a,b,2) + Sz*Fmat(a,b,3) )*chi(:,:,:,b)
+            end do
+
+            ! dipole: local (Beff_gs·F)_ab chi_b  +  nonlocal (F_i psi0)_a * Bx,By,Bz(cross with chi)
+            do b=1,ncomp
+                out(:,:,:,a) = out(:,:,:,a) + gd_val*( Beff_gs_x*Fmat(a,b,1) &
+                             + Beff_gs_y*Fmat(a,b,2) + Beff_gs_z*Fmat(a,b,3) )*chi(:,:,:,b)
+            end do
+            out(:,:,:,a) = out(:,:,:,a) + gd_val*( Fpsi0(:,:,:,a,1)*Bx + Fpsi0(:,:,:,a,2)*By + Fpsi0(:,:,:,a,3)*Bz )
+        end do
+
+        ! Zeeman項 (Bfield): A の局所ポテンシャル部分に含める (対角)
+        out(:,:,:,1) = out(:,:,:,1) + Bfield*chi(:,:,:,1)
+        out(:,:,:,3) = out(:,:,:,3) - Bfield*chi(:,:,:,3)
+
+    end subroutine apply_A
+
+
+    ! ------------------------------------------------------------------
+    !  B 演算子: [B chi]_m(r) = 局所項(c0,c2) + gd の非局所項  (T,V,muは含まない)
+    ! ------------------------------------------------------------------
+    subroutine apply_B(chi, out)
+        complex(8), intent(in)  :: chi(nx,ny,nz,ncomp)
+        complex(8), intent(out) :: out(nx,ny,nz,ncomp)
+        complex(8) :: psiT_chi(nx,ny,nz)             ! sum_n psi0_n chi_n  (no conjugate!)
+        complex(8) :: FpsiT_chi(nx,ny,nz,3)           ! sum_n (F_i psi0)_n chi_n
+        complex(8) :: Bx(nx,ny,nz), By(nx,ny,nz), Bz(nx,ny,nz)
+        integer :: a, i
+
+        psiT_chi = cmplx(0.0d0,0.0d0,8)
+        do a=1,ncomp
+            psiT_chi = psiT_chi + psi0(:,:,:,a)*chi(:,:,:,a)
+        end do
+
+        do i=1,3
+            FpsiT_chi(:,:,:,i) = cmplx(0.0d0,0.0d0,8)
+            do a=1,ncomp
+                FpsiT_chi(:,:,:,i) = FpsiT_chi(:,:,:,i) + Fpsi0(:,:,:,a,i)*chi(:,:,:,a)
+            end do
+        end do
+
+        ! g_i(r') = chi^T F_i psi0  <-> cross_spin_beff(conjg(chi), psi0, ...)
+        call cross_spin_beff(conjg(chi), psi0, Bx, By, Bz)
+
+        do a=1,ncomp
+            out(:,:,:,a) = c0_val*psi0(:,:,:,a)*psiT_chi
+            do i=1,3
+                out(:,:,:,a) = out(:,:,:,a) + c2_val*Fpsi0(:,:,:,a,i)*FpsiT_chi(:,:,:,i)
+            end do
+            out(:,:,:,a) = out(:,:,:,a) + gd_val*( Fpsi0(:,:,:,a,1)*Bx + Fpsi0(:,:,:,a,2)*By + Fpsi0(:,:,:,a,3)*Bz )
+        end do
+    end subroutine apply_B
+
+
+    ! ------------------------------------------------------------------
+    !  フル BdG 演算子 (生; デフレーションなし)
+    !  vec_in  = (u_1,u_2,u_3, v_1,v_2,v_3)  複素長さ 6*n3
+    !  vec_out = M * vec_in
+    ! ------------------------------------------------------------------
+    subroutine apply_BdG_operator_raw(vec_in, vec_out)
+        complex(8), intent(in)  :: vec_in(6*n3)
+        complex(8), intent(out) :: vec_out(6*n3)
+        complex(8) :: u(nx,ny,nz,ncomp), v(nx,ny,nz,ncomp)
+        complex(8) :: Au(nx,ny,nz,ncomp), Bv(nx,ny,nz,ncomp)
+        complex(8) :: Bu_c(nx,ny,nz,ncomp), Av_c(nx,ny,nz,ncomp)
+        integer :: a, off
+
+        do a=1,ncomp
+            off = (a-1)*n3
+            u(:,:,:,a) = reshape(vec_in(off+1:off+n3), [nx,ny,nz])
+            off = (ncomp+a-1)*n3
+            v(:,:,:,a) = reshape(vec_in(off+1:off+n3), [nx,ny,nz])
+        end do
+
+        call apply_A(u, Au)
+        call apply_B(v, Bv)
+        call apply_B(conjg(u), Bu_c)
+        call apply_A(conjg(v), Av_c)
+
+        do a=1,ncomp
+            off = (a-1)*n3
+            vec_out(off+1:off+n3) = reshape(Au(:,:,:,a) + Bv(:,:,:,a), [n3])
+            off = (ncomp+a-1)*n3
+            vec_out(off+1:off+n3) = reshape(-conjg(Bu_c(:,:,:,a)) - conjg(Av_c(:,:,:,a)), [n3])
+        end do
+    end subroutine apply_BdG_operator_raw
+
+
+    ! ------------------------------------------------------------------
+    !  フル BdG 演算子 (ARPACK 用のコールバック; デフレーション済み)
+    !
+    !  M は omega=0 に厳密なゼロモード (u,v)=(psi0,-psi0) (南部-Goldstone,
+    !  U(1)粒子数保存の生成子) を持つが、この点で M はジョルダンブロック
+    !  を持ち対角化不可能であることが知られている。シフトインバートなしの
+    !  Arnoldi法 (znaupd/zneupd) はこの非対角化可能な縮退のせいで収束が
+    !  極端に遅くなったり (実際に運用時、1点あたり数万回の行列ベクトル積
+    !  が必要になった)、内部の固有ベクトル構成でクラッシュしたりすることが
+    !  ある。
+    !
+    !  このゼロモードは物理的に自明(単なる大域的位相の生成子で、励起の
+    !  物理には寄与しない)なので、あらかじめ M' = (I-P) M (I-P) として
+    !  射影 P = |g><g| (g=規格化された goldstone_vec) で除去してから
+    !  ARPACK に渡す。これにより ARPACK が探索する部分空間から縮退・非
+    !  対角化可能な方向が取り除かれ、数値的に健全になる。
+    ! ------------------------------------------------------------------
+    subroutine apply_BdG_operator(vec_in, vec_out)
+        complex(8), intent(in)  :: vec_in(6*n3)
+        complex(8), intent(out) :: vec_out(6*n3)
+        complex(8) :: w_in(6*n3), raw_out(6*n3)
+        complex(8) :: proj
+
+        w_in = vec_in
+        if (goldstone_ready) then
+            proj = sum(conjg(goldstone_vec)*w_in)
+            w_in = w_in - proj*goldstone_vec
+        end if
+
+        call apply_BdG_operator_raw(w_in, raw_out)
+
+        vec_out = raw_out
+        if (goldstone_ready) then
+            proj = sum(conjg(goldstone_vec)*vec_out)
+            vec_out = vec_out - proj*goldstone_vec
+        end if
+    end subroutine apply_BdG_operator
+
+
+    ! ------------------------------------------------------------------
+    !  モード分類: u(dominant_comp) の複素場そのものを角度分解してmを判定
+    !  (bdg_dipolar.f90 の detect_m_quantum を複素場ベースに修正・6成分に拡張)
+    !
+    !  【2026/07 修正】以前は dens=|u|^2+|v|^2 (密度) を角度分解していたが、
+    !  これだと u ~ e^{i m phi} のような位相情報が |.|^2 で消えてしまい、
+    !  常に m=0 と誤判定されるバグがあった。場 u 自身(複素数)を
+    !  exp(-i m phi) で複素フーリエ分解するよう修正した。
+    !
+    !  ルートB(omega^2定式化)の固有ベクトルは実数(渦なし、正味の角運動量
+    !  を運ばない)なので、+m と -m のパワーは数学的に等しくなる(実数信号の
+    !  フーリエ変換の対称性)。物理的に意味を持つのは |m| だけなので、
+    !  +m と -m のパワーを足し合わせてから最大値を探す。
+    !  (ルートA(渦を含む複素版)を使う場合は、power(+m), power(-m) を
+    !   別々に見ることで渦の巻き数の符号まで判定できる拡張が可能)
+    ! ------------------------------------------------------------------
+    subroutine classify_mode(u, v, m_out, parity_out, dominant_comp, mag_weight)
+        complex(8), intent(in)  :: u(nx,ny,nz,ncomp), v(nx,ny,nz,ncomp)
+        integer, intent(out) :: m_out, parity_out, dominant_comp
+        real(8), intent(out) :: mag_weight   ! (pop_{+1}+pop_{-1}) / pop_total :
+                                              ! 磁化ゼロの polar 状態からどれだけ
+                                              ! mF=+-1 へスピンが流れ込むモードかの指標
+        real(8) :: popsum(ncomp)
+        integer, parameter :: n_phi=64, n_rho=16, m_max=4
+        real(8) :: pi, dphi, rho, phi, xi, yi, wx, wy
+        complex(8) :: psi_val, c_m(-m_max:m_max)
+        real(8) :: power(-m_max:m_max), power_folded(0:m_max)
+        real(8) :: pow_even, pow_odd, dx_loc, dy_loc, rho_max, dV
+        complex(8) :: f_top, f_bot
+        integer :: ip, ir, iz, m, ix0, iy0, a
+
+        dV = (L/nx)*(L/ny)*(L/nz)
+        do a=1,ncomp
+            popsum(a) = sum(abs(u(:,:,:,a))**2 + abs(v(:,:,:,a))**2)*dV
+        end do
+        dominant_comp = 1
+        do a=2,ncomp
+            if (popsum(a) > popsum(dominant_comp)) dominant_comp = a
+        end do
+        if (sum(popsum) > 1.0d-300) then
+            mag_weight = (popsum(1)+popsum(3)) / sum(popsum)
+        else
+            mag_weight = 0.0d0
+        end if
+
+        pi = acos(-1.0d0); dphi = 2.0d0*pi/n_phi
+        dx_loc = L/nx; dy_loc = L/ny
+        ! rho_max はTF半径 R_TF=sqrt(2*mu) 程度を目安に動的に決める
+        rho_max = min(1.3d0*sqrt(max(2.0d0*mu_chem, 0.5d0)), 0.45d0*L)
+        power = 0.0d0
+        do iz=1,nz
+            do ir=1,n_rho
+                rho = rho_max*real(ir,8)/real(n_rho,8)
+                c_m = cmplx(0.0d0, 0.0d0, 8)
+                do ip=1,n_phi
+                    phi = dphi*real(ip-1,8)
+                    xi = rho*cos(phi); yi = rho*sin(phi)
+                    ix0 = int((xi+L/2.0d0)/dx_loc)+1
+                    iy0 = int((yi+L/2.0d0)/dy_loc)+1
+                    if (ix0<1 .or. ix0>=nx .or. iy0<1 .or. iy0>=ny) then
+                        psi_val = cmplx(0.0d0, 0.0d0, 8)
+                    else
+                        wx = (xi+L/2.0d0)/dx_loc - real(ix0-1,8)
+                        wy = (yi+L/2.0d0)/dy_loc - real(iy0-1,8)
+                        ! 密度ではなく複素場 u そのものを補間する
+                        psi_val = (1.0d0-wx)*(1.0d0-wy)*u(ix0,  iy0,  iz,dominant_comp) &
+                                +       wx *(1.0d0-wy)*u(ix0+1,iy0,  iz,dominant_comp) &
+                                + (1.0d0-wx)*      wy *u(ix0,  iy0+1,iz,dominant_comp) &
+                                +       wx *       wy *u(ix0+1,iy0+1,iz,dominant_comp)
+                    end if
+                    do m=-m_max, m_max
+                        c_m(m) = c_m(m) + psi_val*exp(cmplx(0.0d0, -real(m,8)*phi, 8))*dphi
+                    end do
+                end do
+                do m=-m_max, m_max
+                    power(m) = power(m) + rho*(abs(c_m(m))**2)
+                end do
+            end do
+        end do
+
+        ! +m と -m を足し合わせて |m| として報告 (実数場では物理的に等価)
+        power_folded(0) = power(0)
+        do m=1,m_max
+            power_folded(m) = power(m) + power(-m)
+        end do
+        m_out = 0
+        do m=1,m_max
+            if (power_folded(m) > power_folded(m_out)) m_out = m
+        end do
+
+        ! z-パリティ: 密度ではなく複素場そのものの符号で判定
+        pow_even=0.0d0; pow_odd=0.0d0
+        do iz=1,nz/2
+            f_top = u(nx/2,ny/2,iz,dominant_comp)
+            f_bot = u(nx/2,ny/2,nz+1-iz,dominant_comp)
+            pow_even = pow_even + abs(f_top+f_bot)**2
+            pow_odd  = pow_odd  + abs(f_top-f_bot)**2
+        end do
+        parity_out = merge(1,-1, pow_even>=pow_odd)
+
+    end subroutine classify_mode
+
+    ! ====================================================================
+    !  ルートB: L_-, L_+ / omega^2 定式化 (Ronen et al. PRA 74, 013623 型)
+    !
+    !  基底状態psi0が実数・渦なしの場合、フルBdG (u,v複素, ルートA) を
+    !  解く代わりに、f=u+v, g=u-v の組み替えにより
+    !
+    !     omega f = L_- g,   omega g = L_+ f
+    !     =>  omega^2 f = L_- L_+ f        (L_± = A ± B, 3x3スピン構造を持つ
+    !                                        real(8) 3成分場に対する実演算子)
+    !
+    !  という実数の固有値問題に帰着できる。この定式化では、自明な
+    !  南部-Goldstoneモード (u,v)=(psi0,-psi0) はf=0 (g=2*psi0のみ非零)
+    !  に対応するため、そもそも f の固有ベクトルとしては現れない。
+    !  したがってルートA (apply_BdG_operator) で必要だった
+    !  ゼロモードのデフレーションが不要になり、数値的にはるかに
+    !  頑健になる。ARPACKは実非対称版 (dnaupd/dneupd) を用いる
+    !  (L_-L_+ は一般には対称行列にならないため)。
+    !
+    !  前提条件: psi0が実数であること(渦なし)。渦を含む基底状態を
+    !  扱いたい場合はルートA (apply_BdG_operator, znaupd/zneupd) を使うこと。
+    ! ====================================================================
+
+    subroutine apply_Lminus(freal, outreal)
+        real(8), intent(in)  :: freal(nx,ny,nz,ncomp)
+        real(8), intent(out) :: outreal(nx,ny,nz,ncomp)
+        complex(8) :: fc(nx,ny,nz,ncomp), Af(nx,ny,nz,ncomp), Bf(nx,ny,nz,ncomp)
+        fc = cmplx(freal, 0.0d0, 8)
+        call apply_A(fc, Af)
+        call apply_B(fc, Bf)
+        outreal = real(Af - Bf, kind=8)
+    end subroutine apply_Lminus
+
+    subroutine apply_Lplus(freal, outreal)
+        real(8), intent(in)  :: freal(nx,ny,nz,ncomp)
+        real(8), intent(out) :: outreal(nx,ny,nz,ncomp)
+        complex(8) :: fc(nx,ny,nz,ncomp), Af(nx,ny,nz,ncomp), Bf(nx,ny,nz,ncomp)
+        fc = cmplx(freal, 0.0d0, 8)
+        call apply_A(fc, Af)
+        call apply_B(fc, Bf)
+        outreal = real(Af + Bf, kind=8)
+    end subroutine apply_Lplus
+
+    ! ARPACK (dnaupd) 用コールバック: vec_in, vec_out は real(8), 長さ 3*n3
+    subroutine apply_M2_operator(vec_in, vec_out)
+        real(8), intent(in)  :: vec_in(3*n3)
+        real(8), intent(out) :: vec_out(3*n3)
+        real(8) :: f(nx,ny,nz,ncomp), Lp_f(nx,ny,nz,ncomp), out3(nx,ny,nz,ncomp)
+        integer :: a, off
+        do a=1,ncomp
+            off = (a-1)*n3
+            f(:,:,:,a) = reshape(vec_in(off+1:off+n3), [nx,ny,nz])
+        end do
+        call apply_Lplus(f, Lp_f)
+        call apply_Lminus(Lp_f, out3)
+        do a=1,ncomp
+            off = (a-1)*n3
+            vec_out(off+1:off+n3) = reshape(out3(:,:,:,a), [n3])
+        end do
+    end subroutine apply_M2_operator
+
+end module sbdg_solver
